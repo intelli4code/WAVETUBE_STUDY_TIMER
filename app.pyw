@@ -1,14 +1,17 @@
 import os
+import re
 import sys
 import time
 import json
+import mimetypes
 import sqlite3
 import socket
 import threading
 import webbrowser
 import subprocess
 import urllib.request
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+import urllib.error
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 try:
@@ -22,26 +25,168 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(BASE_DIR)
 
 DB_PATH = os.path.join(BASE_DIR, "wavetube.db")
+CACHE_DIR = os.path.join(BASE_DIR, "offline_cache")
+AUDIO_CACHE_DIR = os.path.join(CACHE_DIR, "audio")
+THUMB_CACHE_DIR = os.path.join(CACHE_DIR, "thumbs")
+os.makedirs(AUDIO_CACHE_DIR, exist_ok=True)
+os.makedirs(THUMB_CACHE_DIR, exist_ok=True)
+
 PORT = 8765
 last_heartbeat = time.time()
 server_instance = None
 shutdown_requested = False
 stream_cache = {}
+video_stream_cache = {}
+active_streams_count = 0
+streams_lock = threading.Lock()
+close_timer = None
+close_lock = threading.Lock()
+download_jobs = {}
+download_lock = threading.Lock()
+download_semaphore = threading.Semaphore(2)
 
-def proxy_audio_stream(handler, stream_url):
+SAFE_YT_ID_RE = re.compile(r'^[A-Za-z0-9_-]{11}$')
+
+def schedule_close(delay=2.5):
+    """Schedules clean server shutdown when window closes, cancellable by next heartbeat."""
+    global close_timer
+    with close_lock:
+        if close_timer:
+            close_timer.cancel()
+        close_timer = threading.Timer(delay, do_shutdown)
+        close_timer.daemon = True
+        close_timer.start()
+
+def cancel_close():
+    """Cancels scheduled close when client heartbeat arrives (e.g. on page refresh)."""
+    global close_timer
+    with close_lock:
+        if close_timer:
+            close_timer.cancel()
+            close_timer = None
+
+def do_shutdown():
+    """Immediate, clean server shutdown."""
+    global shutdown_requested
+    shutdown_requested = True
+    if server_instance:
+        try:
+            server_instance.server_close()
+        except Exception:
+            pass
+    os._exit(0)
+
+def proxy_audio_stream(handler, stream_url, youtube_id=None, headers=None):
     """Proxy audio stream with HTTP Range support and CORS headers to enable full Web Audio API FFT."""
-    _proxy_stream(handler, stream_url, content_type_fallback='audio/webm')
+    _proxy_stream(handler, stream_url, content_type_fallback='audio/webm', youtube_id=youtube_id, headers_override=headers)
 
-def proxy_video_stream(handler, stream_url):
+def proxy_video_stream(handler, stream_url, youtube_id=None, headers=None):
     """Proxy video stream with HTTP Range support, proper MIME type for HTML5 video element."""
-    _proxy_stream(handler, stream_url, content_type_fallback='video/mp4')
+    _proxy_stream(handler, stream_url, content_type_fallback='video/mp4', youtube_id=youtube_id, headers_override=headers)
 
-def _proxy_stream(handler, stream_url, content_type_fallback='audio/webm'):
-    """Generic streaming proxy with Range support."""
+def guess_audio_mime(file_path):
+    ext = os.path.splitext(file_path)[1].lower()
+    mapping = {
+        '.m4a': 'audio/mp4',
+        '.mp4': 'audio/mp4',
+        '.webm': 'audio/webm',
+        '.opus': 'audio/ogg',
+        '.ogg': 'audio/ogg',
+        '.mp3': 'audio/mpeg',
+        '.wav': 'audio/wav',
+        '.aac': 'audio/aac',
+    }
+    if ext in mapping:
+        return mapping[ext]
+    guessed, _ = mimetypes.guess_type(file_path)
+    return guessed or 'audio/mp4'
+
+def serve_local_file_with_range(handler, file_path, content_type=None, source_label='offline-cache'):
+    """Serve a local cached audio/media file with full HTTP 206 Range support for instant offline seeking."""
+    global active_streams_count, last_heartbeat
+    if not file_path or not os.path.isfile(file_path):
+        handler.send_error(404, "Cached file not found")
+        return
+
+    with streams_lock:
+        active_streams_count += 1
+
+    try:
+        file_size = os.path.getsize(file_path)
+        ctype = content_type or guess_audio_mime(file_path)
+        range_header = handler.headers.get('Range')
+        start = 0
+        end = file_size - 1
+        status_code = 200
+
+        if range_header and range_header.startswith('bytes='):
+            try:
+                range_spec = range_header.replace('bytes=', '').split(',')[0].strip()
+                parts = range_spec.split('-')
+                if parts[0]:
+                    start = int(parts[0])
+                if len(parts) > 1 and parts[1]:
+                    end = int(parts[1])
+                if not parts[0] and len(parts) > 1 and parts[1]:
+                    # Suffix range: bytes=-500
+                    suffix = int(parts[1])
+                    start = max(0, file_size - suffix)
+                    end = file_size - 1
+                start = max(0, min(start, file_size - 1))
+                end = max(start, min(end, file_size - 1))
+                status_code = 206
+            except Exception:
+                start = 0
+                end = file_size - 1
+                status_code = 200
+
+        content_length = (end - start) + 1
+        handler.send_response(status_code)
+        handler.send_header('Content-Type', ctype)
+        handler.send_header('Accept-Ranges', 'bytes')
+        handler.send_header('Content-Length', str(content_length))
+        if status_code == 206:
+            handler.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
+        handler.send_header('Access-Control-Allow-Origin', '*')
+        handler.send_header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
+        handler.send_header('Access-Control-Allow-Headers', 'Range, Accept-Encoding, Origin')
+        handler.send_header('X-WaveTube-Source', source_label)
+        handler.end_headers()
+
+        last_heartbeat = time.time()
+        bytes_remaining = content_length
+        with open(file_path, 'rb') as f:
+            f.seek(start)
+            while bytes_remaining > 0:
+                chunk = f.read(min(65536, bytes_remaining))
+                if not chunk:
+                    break
+                try:
+                    handler.wfile.write(chunk)
+                    bytes_remaining -= len(chunk)
+                except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                    break
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+        pass
+    except Exception as e:
+        print("Local cache stream notice:", e)
+    finally:
+        with streams_lock:
+            active_streams_count = max(0, active_streams_count - 1)
+
+def _proxy_stream(handler, stream_url, content_type_fallback='audio/webm', youtube_id=None, headers_override=None):
+    """Generic streaming proxy with Range support, error recovery and active stream tracking."""
+    global active_streams_count, last_heartbeat
+    with streams_lock:
+        active_streams_count += 1
+    
+    headers_sent = False
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
         }
+        if headers_override and isinstance(headers_override, dict):
+            headers.update(headers_override)
         
         # Forward Range header if browser requested a specific range (for seeking)
         range_header = handler.headers.get('Range')
@@ -54,8 +199,7 @@ def _proxy_stream(handler, stream_url, content_type_fallback='audio/webm'):
             handler.send_response(status_code)
             
             # Forward headers — override Content-Type to correct type
-            content_type = upstream.headers.get('Content-Type', content_type_fallback)
-            # Ensure video streams get proper video MIME type for HTML5 <video>
+            content_type = upstream.headers.get('Content-Type') or content_type_fallback
             if content_type_fallback.startswith('video') and 'audio' in content_type:
                 content_type = content_type_fallback
             handler.send_header('Content-Type', content_type)
@@ -70,8 +214,13 @@ def _proxy_stream(handler, stream_url, content_type_fallback='audio/webm'):
                 handler.send_header('Content-Range', upstream.headers['Content-Range'])
                 
             handler.end_headers()
+            headers_sent = True
+            
+            # Keep heartbeat refreshed while streaming
+            last_heartbeat = time.time()
             
             # Stream in 64KB chunks
+            bytes_written = 0
             while True:
                 chunk = upstream.read(65536)
                 if not chunk:
@@ -79,12 +228,27 @@ def _proxy_stream(handler, stream_url, content_type_fallback='audio/webm'):
                 try:
                     handler.wfile.write(chunk)
                     handler.wfile.flush()
-                except (ConnectionResetError, BrokenPipeError):
+                    bytes_written += len(chunk)
+                    if bytes_written % (1024 * 1024) == 0:
+                        last_heartbeat = time.time()
+                except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
                     break
-    except (ConnectionResetError, BrokenPipeError):
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
         pass
     except Exception as e:
-        print("Stream proxy error:", e)
+        print("Stream proxy notice:", e)
+        # Only clear cache if upstream genuinely returned 403 Forbidden or 410 Gone
+        if youtube_id and isinstance(e, urllib.error.HTTPError) and getattr(e, 'code', None) in (403, 410):
+            stream_cache.pop(youtube_id, None)
+            video_stream_cache.pop(youtube_id, None)
+        if not headers_sent:
+            try:
+                handler.send_error(502, f"Upstream stream error: {e}")
+            except Exception:
+                pass
+    finally:
+        with streams_lock:
+            active_streams_count = max(0, active_streams_count - 1)
 
 def extract_direct_audio(youtube_id):
     """Extract direct audio stream URL using yt-dlp to bypass embedding restrictions."""
@@ -103,7 +267,8 @@ def extract_direct_audio(youtube_id):
         'no_warnings': True,
         'noplaylist': True,
         'extract_flat': False,
-        'skip_download': True
+        'skip_download': True,
+        'socket_timeout': 12
     }
     
     try:
@@ -135,6 +300,7 @@ def extract_direct_audio(youtube_id):
             if stream_url:
                 result = {
                     'stream_url': stream_url,
+                    'headers': info.get('http_headers') or {},
                     'title': info.get('title', f"Track ({youtube_id})"),
                     'author': info.get('uploader') or info.get('channel') or "YouTube",
                     'duration': info.get('duration', 0),
@@ -146,8 +312,6 @@ def extract_direct_audio(youtube_id):
         print(f"Direct stream extraction error for {youtube_id}:", e)
     
     return None
-
-video_stream_cache = {}
 
 def extract_direct_video(youtube_id):
     """Extract direct video stream URL using yt-dlp to bypass embedding restrictions."""
@@ -164,7 +328,8 @@ def extract_direct_video(youtube_id):
         'no_warnings': True,
         'noplaylist': True,
         'extract_flat': False,
-        'skip_download': True
+        'skip_download': True,
+        'socket_timeout': 12
     }
     
     try:
@@ -204,6 +369,7 @@ def extract_direct_video(youtube_id):
             if video_url:
                 result = {
                     'stream_url': video_url,
+                    'headers': info.get('http_headers') or {},
                     'title': info.get('title', f"Video ({youtube_id})"),
                     'author': info.get('uploader') or info.get('channel') or "YouTube",
                     'duration': info.get('duration', 0),
@@ -262,6 +428,19 @@ def init_db():
                 value TEXT NOT NULL
             )
         """)
+
+        # 4. Offline Cache Table (Local Audio & Thumbnail Vault)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS offline_cache (
+                youtube_id TEXT PRIMARY KEY,
+                audio_file TEXT,
+                thumb_file TEXT,
+                mime_type TEXT,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                duration REAL NOT NULL DEFAULT 0,
+                cached_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         
         # Seed default profiles if none exist
         cursor.execute("SELECT COUNT(*) FROM profiles")
@@ -299,11 +478,278 @@ def init_db():
             ("loop_mode", "playlist"),
             ("shuffle", "false"),
             ("active_profile", "Studio Flat"),
-            ("active_index", "0")
+            ("active_index", "0"),
+            ("offline_mode", "false"),
+            ("auto_cache", "true")
         ]
         cursor.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", default_settings)
 
         conn.commit()
+
+# ==============================================================================
+# Offline Media Cache Engine (One-Time Online -> Play Offline Anytime)
+# ==============================================================================
+def get_setting(key, default=""):
+    try:
+        with get_db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else default
+    except Exception:
+        return default
+
+def get_cached_audio_info(youtube_id):
+    """Return (full_path, mime_type, file_size) if cached audio exists on disk, else None."""
+    if not youtube_id or not SAFE_YT_ID_RE.match(youtube_id):
+        return None
+    try:
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT audio_file, mime_type, file_size FROM offline_cache WHERE youtube_id = ?",
+                (youtube_id,)
+            ).fetchone()
+            if row and row["audio_file"]:
+                full_path = os.path.join(AUDIO_CACHE_DIR, row["audio_file"])
+                if os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
+                    return (full_path, row["mime_type"] or guess_audio_mime(full_path), os.path.getsize(full_path))
+                # File missing on disk — clean stale row
+                conn.execute("DELETE FROM offline_cache WHERE youtube_id = ?", (youtube_id,))
+                conn.commit()
+    except Exception:
+        pass
+
+    # Fallback scan in case file exists on disk without DB entry
+    for fname in os.listdir(AUDIO_CACHE_DIR):
+        if fname.startswith(f"{youtube_id}.") and not fname.endswith(".part") and not fname.endswith(".tmp"):
+            full_path = os.path.join(AUDIO_CACHE_DIR, fname)
+            if os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
+                mime = guess_audio_mime(full_path)
+                fsize = os.path.getsize(full_path)
+                try:
+                    with get_db() as conn:
+                        conn.execute("""
+                            INSERT INTO offline_cache (youtube_id, audio_file, mime_type, file_size)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(youtube_id) DO UPDATE SET
+                                audio_file = excluded.audio_file,
+                                mime_type = excluded.mime_type,
+                                file_size = excluded.file_size
+                        """, (youtube_id, fname, mime, fsize))
+                        conn.commit()
+                except Exception:
+                    pass
+                return (full_path, mime, fsize)
+    return None
+
+def get_cached_thumb_path(youtube_id):
+    if not youtube_id or not SAFE_YT_ID_RE.match(youtube_id):
+        return None
+    p = os.path.join(THUMB_CACHE_DIR, f"{youtube_id}.jpg")
+    if os.path.isfile(p) and os.path.getsize(p) > 0:
+        return p
+    return None
+
+def cache_thumbnail(youtube_id, thumb_url=None):
+    """Download and store track thumbnail locally for offline display."""
+    if not youtube_id or not SAFE_YT_ID_RE.match(youtube_id):
+        return None
+    dest = os.path.join(THUMB_CACHE_DIR, f"{youtube_id}.jpg")
+    if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+        return dest
+    url = thumb_url or f"https://img.youtube.com/vi/{youtube_id}/mqdefault.jpg"
+    tmp_path = dest + ".tmp"
+    try:
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        })
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = resp.read()
+            if data and len(data) > 512:
+                with open(tmp_path, 'wb') as f:
+                    f.write(data)
+                os.replace(tmp_path, dest)
+                return dest
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+    return None
+
+def cache_track_worker(youtube_id):
+    """Background worker to download audio + thumbnail for offline playback."""
+    if not HAS_YTDLP or not youtube_id or not SAFE_YT_ID_RE.match(youtube_id):
+        with download_lock:
+            download_jobs[youtube_id] = {"status": "error", "progress": 0, "error": "yt-dlp unavailable or invalid ID"}
+        return
+
+    with download_semaphore:
+        # Check if already cached while waiting in semaphore
+        if get_cached_audio_info(youtube_id):
+            cache_thumbnail(youtube_id)
+            with download_lock:
+                download_jobs[youtube_id] = {"status": "cached", "progress": 100, "error": None}
+            return
+
+        with download_lock:
+            download_jobs[youtube_id] = {"status": "downloading", "progress": 1, "error": None}
+
+        # Cache thumbnail first (fast)
+        cache_thumbnail(youtube_id)
+
+        url = f"https://www.youtube.com/watch?v={youtube_id}"
+        out_template = os.path.join(AUDIO_CACHE_DIR, f"{youtube_id}.%(ext)s")
+
+        def progress_hook(d):
+            st = d.get('status')
+            if st == 'downloading':
+                total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+                downloaded = d.get('downloaded_bytes') or 0
+                pct = int((downloaded / total) * 95) if total > 0 else 10
+                with download_lock:
+                    download_jobs[youtube_id] = {
+                        "status": "downloading",
+                        "progress": max(1, min(99, pct)),
+                        "error": None
+                    }
+            elif st == 'finished':
+                with download_lock:
+                    download_jobs[youtube_id] = {"status": "downloading", "progress": 99, "error": None}
+
+        ydl_opts = {
+            'format': 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best',
+            'outtmpl': out_template,
+            'quiet': True,
+            'no_warnings': True,
+            'noplaylist': True,
+            'socket_timeout': 15,
+            'retries': 3,
+            'progress_hooks': [progress_hook]
+        }
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                downloaded_path = ydl.prepare_filename(info)
+
+                # Locate actual saved file if extension differs
+                if not os.path.isfile(downloaded_path):
+                    for fname in os.listdir(AUDIO_CACHE_DIR):
+                        if fname.startswith(f"{youtube_id}.") and not fname.endswith(".part") and not fname.endswith(".tmp"):
+                            downloaded_path = os.path.join(AUDIO_CACHE_DIR, fname)
+                            break
+
+                if os.path.isfile(downloaded_path) and os.path.getsize(downloaded_path) > 0:
+                    audio_fname = os.path.basename(downloaded_path)
+                    thumb_fname = f"{youtube_id}.jpg" if get_cached_thumb_path(youtube_id) else None
+                    mime = guess_audio_mime(downloaded_path)
+                    fsize = os.path.getsize(downloaded_path)
+                    duration = float(info.get('duration') or 0)
+
+                    with get_db() as conn:
+                        conn.execute("""
+                            INSERT INTO offline_cache (youtube_id, audio_file, thumb_file, mime_type, file_size, duration)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(youtube_id) DO UPDATE SET
+                                audio_file = excluded.audio_file,
+                                thumb_file = excluded.thumb_file,
+                                mime_type = excluded.mime_type,
+                                file_size = excluded.file_size,
+                                duration = excluded.duration,
+                                cached_at = CURRENT_TIMESTAMP
+                        """, (youtube_id, audio_fname, thumb_fname, mime, fsize, duration))
+
+                        # Enrich placeholder title/author in playlist if available
+                        title = info.get('title')
+                        author = info.get('uploader') or info.get('channel')
+                        if title:
+                            conn.execute("""
+                                UPDATE playlist
+                                SET title = CASE WHEN title LIKE 'YouTube Track (%' THEN ? ELSE title END,
+                                    author = CASE WHEN author IN ('Loading artist...', 'YouTube', 'YouTube Creator') AND ? IS NOT NULL THEN ? ELSE author END
+                                WHERE youtube_id = ?
+                            """, (title, author, author, youtube_id))
+                        conn.commit()
+
+                    with download_lock:
+                        download_jobs[youtube_id] = {"status": "cached", "progress": 100, "error": None}
+                else:
+                    with download_lock:
+                        download_jobs[youtube_id] = {"status": "error", "progress": 0, "error": "Downloaded file missing"}
+        except Exception as e:
+            print(f"Offline cache error for {youtube_id}:", e)
+            with download_lock:
+                download_jobs[youtube_id] = {"status": "error", "progress": 0, "error": str(e)}
+
+def start_background_cache(youtube_id):
+    """Queue a track for background offline caching."""
+    if not youtube_id or not SAFE_YT_ID_RE.match(youtube_id):
+        return "invalid"
+    if get_cached_audio_info(youtube_id):
+        return "already_cached"
+    with download_lock:
+        existing = download_jobs.get(youtube_id)
+        if existing and existing.get("status") in ("queued", "downloading"):
+            return "downloading"
+        download_jobs[youtube_id] = {"status": "queued", "progress": 0, "error": None}
+    threading.Thread(target=cache_track_worker, args=(youtube_id,), daemon=True).start()
+    return "started"
+
+def remove_cached_track(youtube_id):
+    """Delete cached audio & thumbnail files for a single track."""
+    if not youtube_id or not SAFE_YT_ID_RE.match(youtube_id):
+        return
+    for fname in os.listdir(AUDIO_CACHE_DIR):
+        if fname.startswith(f"{youtube_id}."):
+            try:
+                os.remove(os.path.join(AUDIO_CACHE_DIR, fname))
+            except Exception:
+                pass
+    thumb_p = os.path.join(THUMB_CACHE_DIR, f"{youtube_id}.jpg")
+    if os.path.exists(thumb_p):
+        try:
+            os.remove(thumb_p)
+        except Exception:
+            pass
+    with get_db() as conn:
+        conn.execute("DELETE FROM offline_cache WHERE youtube_id = ?", (youtube_id,))
+        conn.commit()
+    with download_lock:
+        download_jobs.pop(youtube_id, None)
+
+def get_offline_summary():
+    """Return offline cache statistics, cached IDs, and active download jobs."""
+    cached_map = {}
+    total_bytes = 0
+    with get_db() as conn:
+        rows = conn.execute("SELECT youtube_id, audio_file, file_size, duration, cached_at FROM offline_cache").fetchall()
+        stale_ids = []
+        for r in rows:
+            yid = r["youtube_id"]
+            fpath = os.path.join(AUDIO_CACHE_DIR, r["audio_file"] or "")
+            if r["audio_file"] and os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
+                sz = os.path.getsize(fpath)
+                total_bytes += sz
+                cached_map[yid] = {"file_size": sz, "duration": r["duration"], "cached_at": r["cached_at"]}
+            else:
+                stale_ids.append(yid)
+        if stale_ids:
+            conn.executemany("DELETE FROM offline_cache WHERE youtube_id = ?", [(x,) for x in stale_ids])
+            conn.commit()
+
+    with download_lock:
+        jobs_copy = dict(download_jobs)
+
+    return {
+        "cached_count": len(cached_map),
+        "total_bytes": total_bytes,
+        "cached_ids": list(cached_map.keys()),
+        "cached_map": cached_map,
+        "jobs": jobs_copy,
+        "has_ytdlp": HAS_YTDLP,
+        "offline_mode": get_setting("offline_mode", "false") == "true",
+        "auto_cache": get_setting("auto_cache", "true") == "true"
+    }
 
 # ==============================================================================
 # HTTP Request Handler & REST API Router
@@ -349,11 +795,39 @@ class WaveTubeHandler(SimpleHTTPRequestHandler):
 
         # --- GET /api/playlist ---
         if path == '/api/playlist':
+            offline_info = get_offline_summary()
+            cached_map = offline_info["cached_map"]
+            jobs = offline_info["jobs"]
             with get_db() as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT id, youtube_id, url, title, author, thumbnail, position FROM playlist ORDER BY position ASC, id ASC")
-                rows = [dict(row) for row in cursor.fetchall()]
+                rows = []
+                for row in cursor.fetchall():
+                    item = dict(row)
+                    yid = item["youtube_id"]
+                    is_cached = yid in cached_map
+                    job = jobs.get(yid) or {}
+                    item["is_cached"] = is_cached
+                    item["cache_size"] = cached_map[yid]["file_size"] if is_cached else 0
+                    item["cache_status"] = "cached" if is_cached else job.get("status", "none")
+                    item["cache_progress"] = 100 if is_cached else job.get("progress", 0)
+                    rows.append(item)
             return self.send_json({"playlist": rows})
+
+        # --- GET /api/offline/status ---
+        if path == '/api/offline/status':
+            return self.send_json(get_offline_summary())
+
+        # --- GET /api/thumb (Local Offline-First Thumbnail Endpoint) ---
+        if path.startswith('/api/thumb'):
+            params = parse_qs(parsed_url.query)
+            youtube_id = (params.get('v') or params.get('id') or [''])[0].strip()
+            thumb_path = get_cached_thumb_path(youtube_id)
+            if not thumb_path and get_setting("offline_mode", "false") != "true":
+                thumb_path = cache_thumbnail(youtube_id)
+            if thumb_path and os.path.isfile(thumb_path):
+                return serve_local_file_with_range(self, thumb_path, content_type='image/jpeg', source_label='offline-thumb')
+            return self.send_error(404, "Thumbnail not available offline")
 
         # --- GET /api/profiles ---
         if path == '/api/profiles':
@@ -385,15 +859,31 @@ class WaveTubeHandler(SimpleHTTPRequestHandler):
             else:
                 return self.send_json({"error": "Could not extract direct audio stream for this video."}, status=404)
 
-        # --- GET /api/stream/audio (Direct Audio Stream Proxy with CORS & Range Support) ---
+        # --- GET /api/stream/audio (Offline-First Local Cache -> Online Proxy + Auto-Cache) ---
         if path.startswith('/api/stream/audio'):
             params = parse_qs(parsed_url.query)
             youtube_id = (params.get('v') or params.get('id') or [''])[0].strip()
+            offline_only = (params.get('offline') or ['0'])[0] == '1' or get_setting("offline_mode", "false") == "true"
+
+            # 1. Always prefer local offline cache if available (instant, zero buffering, works offline!)
+            cached_info = get_cached_audio_info(youtube_id)
+            if cached_info:
+                file_path, mime_type, _ = cached_info
+                return serve_local_file_with_range(self, file_path, content_type=mime_type, source_label='offline-cache')
+
+            # 2. If strictly in Offline Mode and not cached, return clear 404
+            if offline_only:
+                return self.send_json({"error": "Track is not cached for offline playback.", "offline_miss": True}, status_code=404)
+
+            # 3. Online streaming via yt-dlp proxy + auto-cache in background for next offline use
+            if get_setting("auto_cache", "true") == "true":
+                start_background_cache(youtube_id)
+
             result = extract_direct_audio(youtube_id)
             if result and result.get('stream_url'):
-                return proxy_audio_stream(self, result['stream_url'])
+                return proxy_audio_stream(self, result['stream_url'], youtube_id=youtube_id, headers=result.get('headers'))
             else:
-                return self.send_json({"error": "Audio stream unavailable."}, status=404)
+                return self.send_json({"error": "Audio stream unavailable."}, status_code=404)
 
         # --- GET /api/stream/video (Direct Video Stream Proxy with CORS & Range Support) ---
         if path.startswith('/api/stream/video'):
@@ -401,7 +891,7 @@ class WaveTubeHandler(SimpleHTTPRequestHandler):
             youtube_id = (params.get('v') or params.get('id') or [''])[0].strip()
             result = extract_direct_video(youtube_id)
             if result and result.get('stream_url'):
-                return proxy_video_stream(self, result['stream_url'])
+                return proxy_video_stream(self, result['stream_url'], youtube_id=youtube_id, headers=result.get('headers'))
             else:
                 return self.send_json({"error": "Video stream unavailable."}, status=404)
 
@@ -425,9 +915,12 @@ class WaveTubeHandler(SimpleHTTPRequestHandler):
             self.send_json({"status": "shutting_down"})
             
             def delayed_kill():
-                time.sleep(0.4)
+                time.sleep(0.5)
                 if server_instance:
-                    server_instance.shutdown()
+                    try:
+                        server_instance.server_close()
+                    except Exception:
+                        pass
                 os._exit(0)
             
             threading.Thread(target=delayed_kill, daemon=True).start()
@@ -549,6 +1042,50 @@ class WaveTubeHandler(SimpleHTTPRequestHandler):
                 conn.commit()
             return self.send_json({"status": "updated"})
 
+        # --- POST /api/offline/cache ---
+        if path == '/api/offline/cache':
+            data = self.read_json_body()
+            ids_to_cache = []
+            if data.get('all_queue'):
+                with get_db() as conn:
+                    ids_to_cache = [r['youtube_id'] for r in conn.execute("SELECT youtube_id FROM playlist ORDER BY position ASC, id ASC").fetchall()]
+            elif isinstance(data.get('youtube_ids'), list):
+                ids_to_cache = [str(x).strip() for x in data.get('youtube_ids') if x]
+            elif data.get('youtube_id'):
+                ids_to_cache = [str(data.get('youtube_id')).strip()]
+
+            if not ids_to_cache:
+                return self.send_json({"error": "No youtube_id provided"}, status_code=400)
+
+            results = {}
+            for yid in ids_to_cache:
+                results[yid] = start_background_cache(yid)
+            return self.send_json({"status": "ok", "results": results})
+
+        # --- POST /api/offline/remove ---
+        if path == '/api/offline/remove':
+            data = self.read_json_body()
+            yid = str(data.get('youtube_id') or '').strip()
+            if not yid:
+                return self.send_json({"error": "Missing youtube_id"}, status_code=400)
+            remove_cached_track(yid)
+            return self.send_json({"status": "removed", "youtube_id": yid})
+
+        # --- POST /api/offline/clear ---
+        if path == '/api/offline/clear':
+            for d in (AUDIO_CACHE_DIR, THUMB_CACHE_DIR):
+                for fname in os.listdir(d):
+                    try:
+                        os.remove(os.path.join(d, fname))
+                    except Exception:
+                        pass
+            with get_db() as conn:
+                conn.execute("DELETE FROM offline_cache")
+                conn.commit()
+            with download_lock:
+                download_jobs.clear()
+            return self.send_json({"status": "cleared"})
+
         self.send_error(404, "Endpoint not found")
 
     def log_message(self, format, *args):
@@ -559,15 +1096,24 @@ class WaveTubeHandler(SimpleHTTPRequestHandler):
 # Server Watchdog & App Lifecycle
 # ==============================================================================
 def watchdog():
-    """Shuts down the server if no heartbeat is received from the browser for 10 seconds."""
-    global last_heartbeat, shutdown_requested
-    # Allow 25 seconds initial grace period for browser launch
-    time.sleep(25)
+    """Shuts down the server if no heartbeat is received from the browser for 120 seconds and no streams active."""
+    global last_heartbeat, shutdown_requested, active_streams_count
+    # Allow 45 seconds initial grace period for browser launch
+    time.sleep(45)
     while not shutdown_requested:
-        time.sleep(2)
-        if time.time() - last_heartbeat > 10:
+        time.sleep(3)
+        with streams_lock:
+            streams_active = (active_streams_count > 0)
+        if streams_active:
+            # Active playback is in progress; keep server alive
+            last_heartbeat = time.time()
+            continue
+        if time.time() - last_heartbeat > 120:
             if server_instance:
-                server_instance.shutdown()
+                try:
+                    server_instance.server_close()
+                except Exception:
+                    pass
             os._exit(0)
 
 def find_available_port(start_port=8765):
@@ -613,9 +1159,24 @@ def main():
     # Initialize SQLite tables & seeds
     init_db()
 
+    # If WaveTube server is already alive and running on 8765, reuse it directly
+    try:
+        check_req = urllib.request.Request("http://127.0.0.1:8765/api/heartbeat")
+        with urllib.request.urlopen(check_req, timeout=1.0) as check_resp:
+            if check_resp.status == 200:
+                launch_browser("http://127.0.0.1:8765/index.html")
+                return
+    except Exception:
+        pass
+
     PORT = find_available_port(8765)
     server_address = ('127.0.0.1', PORT)
-    server_instance = HTTPServer(server_address, WaveTubeHandler)
+    server_instance = ThreadingHTTPServer(server_address, WaveTubeHandler)
+    server_instance.daemon_threads = True
+    try:
+        server_instance.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    except Exception:
+        pass
     
     # Start watchdog thread
     threading.Thread(target=watchdog, daemon=True).start()
@@ -630,7 +1191,10 @@ def main():
         pass
     finally:
         if server_instance:
-            server_instance.server_close()
+            try:
+                server_instance.server_close()
+            except Exception:
+                pass
 
 if __name__ == '__main__':
     main()

@@ -15,19 +15,29 @@
   <!-- YouTube IFrame API Script -->
   <script src="https://www.youtube.com/iframe_api"></script>
   
-  <!-- Tailwind CSS -->
-  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Local Tailwind CSS (Offline-First & Zero CDN Dependency) -->
+  <link rel="stylesheet" href="tailwind.min.css">
+  
+  <!-- Local Offline-First Tailwind JIT Compiler -->
+  <script src="tailwind.cdn.js"></script>
   <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          fontFamily: {
-            sans: ['"Space Grotesk"', 'sans-serif'],
-            mono: ['"JetBrains Mono"', 'monospace'],
+    if (typeof tailwind === "undefined") {
+      document.write('<script src="https://cdn.tailwindcss.com"><\/script>');
+    }
+  </script>
+  <script>
+    if (window.tailwind) {
+      tailwind.config = {
+        darkMode: 'class',
+        theme: {
+          extend: {
+            fontFamily: {
+              sans: ['"Space Grotesk"', 'sans-serif'],
+              mono: ['"JetBrains Mono"', 'monospace'],
+            }
           }
         }
-      }
+      };
     }
   </script>
 
@@ -574,6 +584,7 @@
         <div class="lux-card p-2.5 flex justify-between items-center"><span class="text-white font-bold">S</span> <span class="text-neutral-400">Shuffle</span></div>
         <div class="lux-card p-2.5 flex justify-between items-center"><span class="text-white font-bold">V</span> <span class="text-neutral-400">Toggle Video</span></div>
         <div class="lux-card p-2.5 flex justify-between items-center"><span class="text-white font-bold">B</span> <span class="text-neutral-400">Direct Bypass</span></div>
+        <div class="lux-card p-2.5 flex justify-between items-center"><span class="text-white font-bold">O</span> <span class="text-white font-bold">Offline Mode</span></div>
         <div class="lux-card p-2.5 flex justify-between items-center"><span class="text-white font-bold">?</span> <span class="text-neutral-400">Help</span></div>
       </div>
       <div class="text-right pt-2 border-t border-neutral-800">
@@ -653,6 +664,75 @@
     </div>
   </div>
 
+  <!-- Offline Vault & Cache Manager Modal -->
+  <div id="offlineVaultModal" class="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm hidden items-center justify-center p-4">
+    <div class="lux-box w-full max-w-lg p-6 border border-neutral-700 shadow-2xl space-y-4 font-mono text-xs">
+      <div class="flex items-center justify-between border-b border-neutral-800 pb-3">
+        <div>
+          <h3 class="text-sm font-bold tracking-wider uppercase text-white flex items-center gap-2">
+            <span>// OFFLINE VAULT & CACHE ENGINE</span>
+          </h3>
+          <p class="text-[11px] text-neutral-400 mt-0.5">Fetch once online, play anytime offline with full FFT & DJ DSP</p>
+        </div>
+        <button id="closeOfflineVaultBtn" class="text-neutral-400 hover:text-white p-1 text-sm">✕</button>
+      </div>
+
+      <!-- Status Summary Grid -->
+      <div class="grid grid-cols-3 gap-2 text-center">
+        <div class="lux-card p-3">
+          <div class="text-[10px] text-neutral-500 uppercase">NETWORK</div>
+          <div id="vaultNetStatus" class="text-xs font-bold text-white mt-1">ONLINE</div>
+        </div>
+        <div class="lux-card p-3">
+          <div class="text-[10px] text-neutral-500 uppercase">CACHED TRACKS</div>
+          <div id="vaultCachedCount" class="text-xs font-bold text-white mt-1">0 / 0</div>
+        </div>
+        <div class="lux-card p-3">
+          <div class="text-[10px] text-neutral-500 uppercase">VAULT SIZE</div>
+          <div id="vaultDiskSize" class="text-xs font-bold text-white mt-1">0.0 MB</div>
+        </div>
+      </div>
+
+      <!-- Toggles -->
+      <div class="space-y-2">
+        <div class="lux-card p-3 flex items-center justify-between gap-3">
+          <div>
+            <div class="text-xs font-bold text-white uppercase">OFFLINE MODE (LOCAL ONLY)</div>
+            <div class="text-[10px] text-neutral-400 mt-0.5">Play strictly from local disk cache without internet requests</div>
+          </div>
+          <button id="vaultOfflineModeBtn" class="btn-lux px-3 py-1.5 text-[11px] font-bold uppercase shrink-0">OFF</button>
+        </div>
+
+        <div class="lux-card p-3 flex items-center justify-between gap-3">
+          <div>
+            <div class="text-xs font-bold text-white uppercase">AUTO-CACHE ON PLAY / ADD</div>
+            <div class="text-[10px] text-neutral-400 mt-0.5">Automatically save tracks offline the first time you fetch them online</div>
+          </div>
+          <button id="vaultAutoCacheBtn" class="btn-lux btn-active px-3 py-1.5 text-[11px] font-bold uppercase shrink-0">ON</button>
+        </div>
+      </div>
+
+      <!-- Active Downloads Progress -->
+      <div id="vaultActiveJobsBox" class="hidden lux-card p-3 space-y-2">
+        <div class="text-[10px] text-neutral-400 uppercase font-bold">ACTIVE OFFLINE DOWNLOADS</div>
+        <div id="vaultActiveJobsList" class="space-y-1.5 max-h-32 overflow-y-auto custom-scroll"></div>
+      </div>
+
+      <!-- Actions -->
+      <div class="flex items-center justify-between gap-2 pt-3 border-t border-neutral-800 flex-wrap">
+        <button id="vaultClearCacheBtn" class="btn-lux text-neutral-400 hover:text-red-400 hover:border-red-900 px-3 py-2 text-[11px] uppercase">
+          CLEAR VAULT
+        </button>
+        <div class="flex items-center gap-2 ml-auto">
+          <button id="vaultCacheAllBtn" class="btn-lux-primary px-4 py-2 text-[11px] uppercase font-bold">
+            ⬇ CACHE ENTIRE QUEUE
+          </button>
+          <button id="dismissOfflineVaultBtn" class="btn-lux px-4 py-2 text-[11px] uppercase">DONE</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Main Console Layout -->
   <div id="mainConsoleLayout" class="space-y-4 w-full relative z-10">
     
@@ -672,6 +752,12 @@
       </div>
 
       <div class="flex items-center gap-2 flex-wrap">
+        <button id="offlineModeToggleBtn" class="btn-lux text-xs px-3 py-1.5 font-mono flex items-center gap-1.5 text-white border-neutral-500 hover:border-white transition-all" title="Toggle Offline Mode (O)">
+          <span id="offlineModeIcon">📡</span> <span id="offlineModeLabel">ONLINE</span>
+        </button>
+        <button id="offlineVaultBtn" class="btn-lux text-xs px-3 py-1.5 font-mono flex items-center gap-1.5 text-white border-neutral-600 hover:border-white" title="Open Offline Vault & Cache Manager">
+          <span>💾</span> <span id="offlineVaultLabel">VAULT (0)</span>
+        </button>
         <button id="djModeToggleBtn" class="btn-lux text-xs px-3 py-1.5 font-mono flex items-center gap-1.5 text-white border-neutral-500 hover:border-white transition-all" title="Toggle Pro DJ Deck Console (D)">
           <span id="djModeIcon">🎛</span> <span id="djModeLabel">PRO DJ DECK</span>
         </button>
@@ -1154,6 +1240,7 @@
             </div>
 
             <div class="flex items-center gap-1 font-mono text-xs">
+              <button id="cacheAllQueueBtn" class="btn-lux p-1.5 px-2 text-white border-neutral-600 hover:border-white" title="Download all queued tracks for Offline Mode">⬇ ALL</button>
               <button id="exportPlaylistBtn" class="btn-lux p-1.5 px-2" title="Export Playlist JSON">EXP</button>
               <button id="importPlaylistBtn" class="btn-lux p-1.5 px-2" title="Import Playlist JSON">IMP</button>
               <input type="file" id="importFileInput" class="hidden" accept=".json">
@@ -1215,10 +1302,23 @@
         shuffle: false,
         videoMode: false,
         djMode: false,
+        offlineMode: false,
+        autoCache: true,
         visualizer_style: "bars",
         ambient_intensity: 0.7
+      },
+      offlineStats: {
+        cached_count: 0,
+        total_bytes: 0,
+        jobs: {}
       }
     };
+
+    const OFFLINE_FALLBACK_COVER = "data:image/svg+xml," + encodeURIComponent(
+      "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'><rect width='200' height='200' fill='#0a0a0a'/><rect x='8' y='8' width='184' height='184' fill='none' stroke='#262626' stroke-width='2'/><path d='M100 55v55.5c-4.2-2.4-9.1-3.9-14.3-3.9-15.8 0-28.6 12.8-28.6 28.6S69.9 163.8 85.7 163.8s28.6-12.8 28.6-28.6V82h28.6V55H100z' fill='#ffffff' opacity='0.85'/></svg>"
+    );
+
+    let offlinePollTimer = null;
 
     let player = null;
     let ytReady = false;
@@ -1292,6 +1392,24 @@
       djModeToggleBtn: document.getElementById("djModeToggleBtn"),
       djModeIcon: document.getElementById("djModeIcon"),
       djModeLabel: document.getElementById("djModeLabel"),
+      offlineModeToggleBtn: document.getElementById("offlineModeToggleBtn"),
+      offlineModeIcon: document.getElementById("offlineModeIcon"),
+      offlineModeLabel: document.getElementById("offlineModeLabel"),
+      offlineVaultBtn: document.getElementById("offlineVaultBtn"),
+      offlineVaultLabel: document.getElementById("offlineVaultLabel"),
+      offlineVaultModal: document.getElementById("offlineVaultModal"),
+      closeOfflineVaultBtn: document.getElementById("closeOfflineVaultBtn"),
+      dismissOfflineVaultBtn: document.getElementById("dismissOfflineVaultBtn"),
+      vaultNetStatus: document.getElementById("vaultNetStatus"),
+      vaultCachedCount: document.getElementById("vaultCachedCount"),
+      vaultDiskSize: document.getElementById("vaultDiskSize"),
+      vaultOfflineModeBtn: document.getElementById("vaultOfflineModeBtn"),
+      vaultAutoCacheBtn: document.getElementById("vaultAutoCacheBtn"),
+      vaultActiveJobsBox: document.getElementById("vaultActiveJobsBox"),
+      vaultActiveJobsList: document.getElementById("vaultActiveJobsList"),
+      vaultClearCacheBtn: document.getElementById("vaultClearCacheBtn"),
+      vaultCacheAllBtn: document.getElementById("vaultCacheAllBtn"),
+      cacheAllQueueBtn: document.getElementById("cacheAllQueueBtn"),
       djVuLeft: document.getElementById("djVuLeft"),
       djVuRight: document.getElementById("djVuRight"),
       djTurntablePlatter: document.getElementById("djTurntablePlatter"),
@@ -1549,16 +1667,266 @@
     }
 
     // =========================================================================
-    // DIRECT AUDIO STREAM BYPASS ENGINE (Solves Error 150 / 101 & CORS)
+    // DIRECT AUDIO STREAM BYPASS & OFFLINE VAULT PLAYBACK ENGINE
     // =========================================================================
+    function isEffectivelyOffline() {
+      return state.settings.offlineMode || !navigator.onLine;
+    }
+
+    function getTrackCoverUrl(track) {
+      if (!track || !track.youtubeId) return OFFLINE_FALLBACK_COVER;
+      if (window.location.protocol.startsWith("http")) {
+        return `/api/thumb?v=${encodeURIComponent(track.youtubeId)}`;
+      }
+      return track.thumbnail || OFFLINE_FALLBACK_COVER;
+    }
+
+    function formatBytes(bytes) {
+      const b = Number(bytes) || 0;
+      if (b < 1024) return `${b} B`;
+      if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+      if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+      return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+
+    function updateOfflineUI() {
+      const offlineOn = state.settings.offlineMode;
+      const netOnline = navigator.onLine;
+
+      if (dom.offlineModeToggleBtn) {
+        if (offlineOn) {
+          dom.offlineModeToggleBtn.className = "btn-lux btn-active text-xs px-3 py-1.5 font-mono flex items-center gap-1.5 shadow-md";
+          dom.offlineModeIcon.textContent = "✈";
+          dom.offlineModeLabel.textContent = "OFFLINE MODE";
+        } else if (!netOnline) {
+          dom.offlineModeToggleBtn.className = "btn-lux text-xs px-3 py-1.5 font-mono flex items-center gap-1.5 text-amber-300 border-amber-500/60";
+          dom.offlineModeIcon.textContent = "⚠";
+          dom.offlineModeLabel.textContent = "NO INTERNET";
+        } else {
+          dom.offlineModeToggleBtn.className = "btn-lux text-xs px-3 py-1.5 font-mono flex items-center gap-1.5 text-white border-neutral-500 hover:border-white transition-all";
+          dom.offlineModeIcon.textContent = "📡";
+          dom.offlineModeLabel.textContent = "ONLINE";
+        }
+      }
+
+      const cachedInQueue = state.playlist.filter(t => t.isCached).length;
+      const totalQueue = state.playlist.length;
+      if (dom.offlineVaultLabel) {
+        dom.offlineVaultLabel.textContent = `VAULT (${cachedInQueue}/${totalQueue})`;
+      }
+
+      if (dom.vaultNetStatus) {
+        dom.vaultNetStatus.textContent = offlineOn ? "OFFLINE MODE" : (netOnline ? "ONLINE" : "DISCONNECTED");
+      }
+      if (dom.vaultCachedCount) {
+        dom.vaultCachedCount.textContent = `${cachedInQueue} / ${totalQueue}`;
+      }
+      if (dom.vaultDiskSize) {
+        dom.vaultDiskSize.textContent = formatBytes(state.offlineStats.total_bytes || 0);
+      }
+      if (dom.vaultOfflineModeBtn) {
+        dom.vaultOfflineModeBtn.textContent = offlineOn ? "ON" : "OFF";
+        dom.vaultOfflineModeBtn.className = offlineOn
+          ? "btn-lux btn-active px-3 py-1.5 text-[11px] font-bold uppercase shrink-0"
+          : "btn-lux px-3 py-1.5 text-[11px] font-bold uppercase shrink-0";
+      }
+      if (dom.vaultAutoCacheBtn) {
+        const ac = state.settings.autoCache;
+        dom.vaultAutoCacheBtn.textContent = ac ? "ON" : "OFF";
+        dom.vaultAutoCacheBtn.className = ac
+          ? "btn-lux btn-active px-3 py-1.5 text-[11px] font-bold uppercase shrink-0"
+          : "btn-lux px-3 py-1.5 text-[11px] font-bold uppercase shrink-0";
+      }
+
+      // Render active download jobs inside Vault modal
+      if (dom.vaultActiveJobsBox && dom.vaultActiveJobsList) {
+        const jobs = state.offlineStats.jobs || {};
+        const activeEntries = Object.entries(jobs).filter(([, j]) => j && (j.status === "queued" || j.status === "downloading"));
+        if (activeEntries.length > 0) {
+          dom.vaultActiveJobsBox.classList.remove("hidden");
+          dom.vaultActiveJobsList.innerHTML = activeEntries.map(([yid, j]) => {
+            const tr = state.playlist.find(t => t.youtubeId === yid);
+            const label = tr ? tr.title : yid;
+            const pct = Number(j.progress || 0);
+            return `
+              <div class="space-y-1">
+                <div class="flex justify-between text-[10px]">
+                  <span class="truncate text-neutral-300 pr-2">${escapeHtml(label)}</span>
+                  <span class="text-white font-bold shrink-0">${j.status === "queued" ? "QUEUED" : pct + "%"}</span>
+                </div>
+                <div class="w-full h-1 bg-neutral-800 overflow-hidden">
+                  <div class="h-full bg-white transition-all duration-300" style="width:${pct}%"></div>
+                </div>
+              </div>
+            `;
+          }).join("");
+        } else {
+          dom.vaultActiveJobsBox.classList.add("hidden");
+          dom.vaultActiveJobsList.innerHTML = "";
+        }
+      }
+    }
+
+    async function refreshOfflineStatus() {
+      const data = await apiRequest("/api/offline/status");
+      if (!data) return;
+
+      state.offlineStats = data;
+      const cachedSet = new Set(data.cached_ids || []);
+      const jobs = data.jobs || {};
+      let hasActiveJobs = false;
+      let changed = false;
+
+      state.playlist.forEach(t => {
+        const wasCached = !!t.isCached;
+        const nowCached = cachedSet.has(t.youtubeId);
+        const job = jobs[t.youtubeId] || {};
+        const newStatus = nowCached ? "cached" : (job.status || "none");
+        const newProg = nowCached ? 100 : (job.progress || 0);
+
+        if (wasCached !== nowCached || t.cacheStatus !== newStatus || t.cacheProgress !== newProg) {
+          changed = true;
+        }
+        t.isCached = nowCached;
+        t.cacheSize = (data.cached_map && data.cached_map[t.youtubeId]) ? data.cached_map[t.youtubeId].file_size : 0;
+        t.cacheStatus = newStatus;
+        t.cacheProgress = newProg;
+
+        if (newStatus === "queued" || newStatus === "downloading") {
+          hasActiveJobs = true;
+        }
+      });
+
+      if (!hasActiveJobs) {
+        Object.values(jobs).forEach(j => {
+          if (j && (j.status === "queued" || j.status === "downloading")) hasActiveJobs = true;
+        });
+      }
+
+      if (changed) renderPlaylist();
+      updateOfflineUI();
+
+      if (!hasActiveJobs && offlinePollTimer) {
+        clearInterval(offlinePollTimer);
+        offlinePollTimer = null;
+      }
+    }
+
+    function startOfflinePoll() {
+      if (offlinePollTimer) return;
+      offlinePollTimer = setInterval(refreshOfflineStatus, 1800);
+    }
+
+    async function cacheTrackOffline(youtubeId, silent = false) {
+      if (!youtubeId) return;
+      if (isEffectivelyOffline()) {
+        if (!silent) showToast("Go online first to download tracks for offline use", "error");
+        return;
+      }
+      const tr = state.playlist.find(t => t.youtubeId === youtubeId);
+      if (tr && tr.isCached) {
+        if (!silent) showToast("Track is already saved in Offline Vault", "info");
+        return;
+      }
+      if (tr) {
+        tr.cacheStatus = "queued";
+        tr.cacheProgress = 0;
+        renderPlaylist();
+      }
+      const res = await apiRequest("/api/offline/cache", "POST", { youtube_id: youtubeId });
+      if (res) {
+        if (!silent) showToast("Downloading track to Offline Vault...", "info");
+        startOfflinePoll();
+        setTimeout(refreshOfflineStatus, 500);
+      }
+    }
+
+    async function cacheEntireQueue() {
+      if (isEffectivelyOffline()) {
+        showToast("Turn off Offline Mode and connect to internet to cache queue", "error");
+        return;
+      }
+      const uncached = state.playlist.filter(t => !t.isCached);
+      if (uncached.length === 0) {
+        showToast("All tracks in queue are already offline-ready!", "success");
+        return;
+      }
+      uncached.forEach(t => {
+        t.cacheStatus = "queued";
+        t.cacheProgress = 0;
+      });
+      renderPlaylist();
+      const res = await apiRequest("/api/offline/cache", "POST", { all_queue: true });
+      if (res) {
+        showToast(`Caching ${uncached.length} track(s) for offline playback...`, "success");
+        startOfflinePoll();
+        setTimeout(refreshOfflineStatus, 600);
+      }
+    }
+
+    async function removeOfflineTrack(youtubeId) {
+      if (!youtubeId) return;
+      await apiRequest("/api/offline/remove", "POST", { youtube_id: youtubeId });
+      const tr = state.playlist.find(t => t.youtubeId === youtubeId);
+      if (tr) {
+        tr.isCached = false;
+        tr.cacheStatus = "none";
+        tr.cacheProgress = 0;
+        tr.cacheSize = 0;
+      }
+      await refreshOfflineStatus();
+      renderPlaylist();
+      showToast("Removed track from Offline Vault", "info");
+    }
+
+    async function clearOfflineVault() {
+      if (!confirm("Delete all locally cached offline audio & thumbnails from offline_cache/? (Your SQLite playlist stays intact)")) return;
+      await apiRequest("/api/offline/clear", "POST");
+      state.playlist.forEach(t => {
+        t.isCached = false;
+        t.cacheStatus = "none";
+        t.cacheProgress = 0;
+        t.cacheSize = 0;
+      });
+      await refreshOfflineStatus();
+      renderPlaylist();
+      showToast("Offline Vault cleared", "info");
+    }
+
+    async function toggleOfflineMode(forceState = null) {
+      state.settings.offlineMode = forceState !== null ? forceState : !state.settings.offlineMode;
+      await apiRequest("/api/settings", "POST", { offline_mode: state.settings.offlineMode ? "true" : "false" });
+      updateOfflineUI();
+      if (state.settings.offlineMode) {
+        const cachedCount = state.playlist.filter(t => t.isCached).length;
+        showToast(`Offline Mode ON — ${cachedCount} track(s) ready locally`, "success");
+      } else {
+        showToast("Online Mode ON — online fetching & auto-cache enabled", "info");
+      }
+    }
+
+    async function toggleAutoCache() {
+      state.settings.autoCache = !state.settings.autoCache;
+      await apiRequest("/api/settings", "POST", { auto_cache: state.settings.autoCache ? "true" : "false" });
+      updateOfflineUI();
+      showToast(`Auto-Cache on Play: ${state.settings.autoCache ? "ON" : "OFF"}`, "info");
+    }
+
     async function playViaDirectStreamBypass(trackIndex = null) {
       const idx = trackIndex !== null ? trackIndex : state.activeIndex;
       const track = state.playlist[idx];
-      if (!track) return;
+      if (!track) return false;
 
+      if (isEffectivelyOffline() && !track.isCached) {
+        setStatus("NOT CACHED OFFLINE", "bg-neutral-900 text-neutral-400 border-neutral-700");
+        setPlayButtonState(false);
+        showToast("Track not saved offline yet. Go online once to cache it!", "error");
+        return false;
+      }
+
+      resumeAudioContextOnInteraction();
       hideRestriction();
-      setStatus("BUFFERING PROXY...", "bg-neutral-800 text-white border-neutral-600");
-      showToast(`Buffering direct unrestricted stream for "${track.title}"...`, "info");
+      setStatus(track.isCached ? "LOADING OFFLINE..." : "BUFFERING PROXY...", "bg-neutral-800 text-white border-neutral-600");
 
       // Pause YouTube player if active
       if (ytReady && player) {
@@ -1569,10 +1937,11 @@
         state.useDirectAudio = true;
         state.activeIndex = idx;
 
-        // Use local same-origin Python audio streaming proxy (prevents all CORS issues)
-        const proxyStreamUrl = `/api/stream/audio?v=${encodeURIComponent(track.youtubeId)}`;
+        // Use local same-origin Python audio endpoint (serves local offline cache first, else online proxy)
+        const proxyStreamUrl = `/api/stream/audio?v=${encodeURIComponent(track.youtubeId)}${isEffectivelyOffline() ? "&offline=1" : ""}`;
         if (directAudioEl.src !== window.location.origin + proxyStreamUrl && !directAudioEl.src.endsWith(proxyStreamUrl)) {
           directAudioEl.src = proxyStreamUrl;
+          directAudioEl.load();
         }
 
         directAudioEl.playbackRate = Number(state.settings.speed);
@@ -1580,60 +1949,73 @@
         
         hookDirectAudioToAnalyser();
 
-        // If in Video Mode, also stream direct HD video to directVideoPlayer
-        if (state.settings.videoMode && dom.directVideoPlayer) {
+        // If in Video Mode and online, also stream direct HD video to directVideoPlayer
+        if (state.settings.videoMode && dom.directVideoPlayer && !isEffectivelyOffline()) {
           const proxyVideoUrl = `/api/stream/video?v=${encodeURIComponent(track.youtubeId)}`;
           if (dom.directVideoPlayer.src !== window.location.origin + proxyVideoUrl && !dom.directVideoPlayer.src.endsWith(proxyVideoUrl)) {
             dom.directVideoPlayer.src = proxyVideoUrl;
+            dom.directVideoPlayer.load();
           }
           dom.directVideoPlayer.classList.remove("hidden");
           dom.youtubePlayer.classList.add("hidden");
           dom.directVideoPlayer.currentTime = directAudioEl.currentTime || 0;
         }
 
+        if (track.isCached) {
+          dom.playerEngineBadge.textContent = "OFFLINE VAULT (LOCAL)";
+          dom.playerEngineBadge.className = "text-[9px] bg-white text-black font-bold px-1.5 py-0.2 font-mono border border-white";
+        } else {
+          dom.playerEngineBadge.textContent = "DIRECT STREAM (BYPASS)";
+          dom.playerEngineBadge.className = "text-[9px] bg-white text-black font-bold px-1.5 py-0.2 font-mono border border-white";
+        }
+        dom.directStreamBanner.classList.remove("hidden");
+
+        // Trigger background auto-cache polling if online & not yet cached
+        if (!track.isCached && state.settings.autoCache && !isEffectivelyOffline()) {
+          startOfflinePoll();
+          setTimeout(refreshOfflineStatus, 1000);
+        }
+
         const playPromise = directAudioEl.play();
         if (playPromise !== undefined) {
-          playPromise.then(() => {
-            dom.playerEngineBadge.textContent = "DIRECT STREAM (BYPASS)";
-            dom.playerEngineBadge.className = "text-[9px] bg-white text-black font-bold px-1.5 py-0.2 font-mono border border-white";
-            dom.directStreamBanner.classList.remove("hidden");
-            
-            if (state.settings.videoMode && dom.directVideoPlayer) {
-              dom.directVideoPlayer.play().catch(() => {});
-            }
-
-            setPlayButtonState(true);
-            setStatus("PLAYING (DIRECT STREAM)", "bg-white text-black font-bold border-white");
-            startProgressTimer();
-            updateHeaderDisplay();
-            renderPlaylist();
-            showToast("Direct Stream Active! 100% Unrestricted Audio & Video.", "success");
-          }).catch(err => {
-            if (err.name === "NotAllowedError") {
-              setStatus("CLICK PLAY TO START", "bg-neutral-900 text-white border-neutral-600");
-              setPlayButtonState(false);
-              showToast("Click Play button to start playback", "info");
-            } else {
-              console.warn("Direct play notice:", err.message);
-            }
-          });
+          await playPromise;
+          setPlayButtonState(true);
+          setStatus(track.isCached ? "PLAYING (OFFLINE LOCAL)" : "PLAYING (DIRECT STREAM)", "bg-white text-black font-bold border-white");
+          startProgressTimer();
+          updateHeaderDisplay();
+          renderPlaylist();
+          if (state.settings.videoMode && dom.directVideoPlayer && !isEffectivelyOffline()) {
+            dom.directVideoPlayer.play().catch(() => {});
+          }
         }
         return true;
       } catch (err) {
-        console.error("Direct stream bypass error:", err);
+        console.warn("Direct stream bypass notice:", err);
+        if (err.name === "NotAllowedError") {
+          setStatus("CLICK PLAY TO START", "bg-neutral-900 text-white border-neutral-600");
+          setPlayButtonState(false);
+          showToast("Click Play button to start playback", "info");
+          return false;
+        }
+        if (isEffectivelyOffline()) {
+          setStatus("OFFLINE — NOT CACHED", "bg-neutral-900 text-neutral-400 border-neutral-700");
+          setPlayButtonState(false);
+          showToast("Offline playback unavailable for this track (not cached yet)", "error");
+          return false;
+        }
+        // If direct stream fails while online, fall back to YouTube iframe
+        showToast("Direct stream unavailable, falling back to YouTube player", "info");
+        switchBackToYouTubePlayer(true);
+        return false;
       }
-
-      setStatus("STREAM ERROR", "bg-neutral-900 text-neutral-400 border-neutral-700");
-      showToast("Could not resolve direct stream for this video", "error");
-      return false;
     }
 
-    function switchBackToYouTubePlayer() {
+    function switchBackToYouTubePlayer(shouldAutoPlay = true) {
       state.useDirectAudio = false;
-      directAudioEl.pause();
+      try { directAudioEl.pause(); } catch (e) {}
       directAudioEl.src = "";
       if (dom.directVideoPlayer) {
-        dom.directVideoPlayer.pause();
+        try { dom.directVideoPlayer.pause(); } catch (e) {}
         dom.directVideoPlayer.src = "";
         dom.directVideoPlayer.classList.add("hidden");
       }
@@ -1641,13 +2023,36 @@
       dom.playerEngineBadge.textContent = "YOUTUBE ENGINE";
       dom.playerEngineBadge.className = "text-[9px] bg-neutral-900 text-neutral-400 px-1.5 py-0.2 font-mono border border-neutral-800";
       dom.directStreamBanner.classList.add("hidden");
-      playActiveTrack();
+
+      const track = state.playlist[state.activeIndex];
+      if (track && ytReady && player) {
+        try {
+          if (shouldAutoPlay) {
+            if (typeof player.loadVideoById === "function") {
+              player.loadVideoById(track.youtubeId, 0);
+            } else if (typeof player.cueVideoById === "function") {
+              player.cueVideoById(track.youtubeId, 0);
+              player.playVideo();
+            }
+          } else {
+            if (typeof player.cueVideoById === "function") {
+              player.cueVideoById(track.youtubeId, 0);
+            }
+          }
+          applySettingsToPlayer();
+          updateHeaderDisplay();
+          renderPlaylist();
+        } catch (e) {
+          console.warn("YouTube fallback error:", e);
+        }
+      }
     }
 
     // Direct Audio & Video Element Event Listeners
     directAudioEl.addEventListener("play", () => {
       setPlayButtonState(true);
-      setStatus("PLAYING (DIRECT STREAM)", "bg-white text-black font-bold border-white");
+      const cur = state.playlist[state.activeIndex];
+      setStatus(cur && cur.isCached ? "PLAYING (OFFLINE LOCAL)" : "PLAYING (DIRECT STREAM)", "bg-white text-black font-bold border-white");
       startProgressTimer();
       if (state.settings.videoMode && dom.directVideoPlayer && dom.directVideoPlayer.src) {
         dom.directVideoPlayer.play().catch(() => {});
@@ -1673,8 +2078,17 @@
     });
 
     directAudioEl.addEventListener("error", () => {
-      console.warn("Direct audio error event, retrying via YouTube...");
-      showToast("Direct stream buffer refreshed", "info");
+      console.warn("Direct audio error event:", directAudioEl.error);
+      if (state.useDirectAudio) {
+        if (isEffectivelyOffline()) {
+          setStatus("OFFLINE — NOT CACHED", "bg-neutral-900 text-neutral-400 border-neutral-700");
+          setPlayButtonState(false);
+          showToast("Track not cached for offline playback", "error");
+          return;
+        }
+        showToast("Direct stream error, switching to YouTube player...", "info");
+        switchBackToYouTubePlayer(true);
+      }
     });
 
     // =========================================================================
@@ -1703,6 +2117,10 @@
           title: item.title,
           author: item.author,
           thumbnail: item.thumbnail,
+          isCached: !!item.is_cached,
+          cacheSize: item.cache_size || 0,
+          cacheStatus: item.cache_status || (item.is_cached ? "cached" : "none"),
+          cacheProgress: item.cache_progress || (item.is_cached ? 100 : 0),
           unavailable: false,
           errorCode: null
         }));
@@ -1722,6 +2140,8 @@
         if (s.shuffle !== undefined) state.settings.shuffle = s.shuffle === "true";
         if (s.active_profile !== undefined) state.activeProfile = s.active_profile;
         if (s.active_index !== undefined) state.activeIndex = Math.max(0, Math.min(state.playlist.length - 1, Number(s.active_index) || 0));
+        if (s.offline_mode !== undefined) state.settings.offlineMode = s.offline_mode === "true";
+        if (s.auto_cache !== undefined) state.settings.autoCache = s.auto_cache !== "false";
         if (s.dj_mode !== undefined) {
           state.settings.djMode = s.dj_mode === "true";
           applyDjModeUI();
@@ -1738,6 +2158,7 @@
       updateLoopUI();
       updateShuffleUI();
       setVolume(state.settings.volume);
+      await refreshOfflineStatus();
     }
 
     // =========================================================================
@@ -1858,6 +2279,10 @@
         title: initialTitle,
         author: "Loading artist...",
         thumbnail: `https://img.youtube.com/vi/${parsed.id}/mqdefault.jpg`,
+        isCached: false,
+        cacheSize: 0,
+        cacheStatus: "none",
+        cacheProgress: 0,
         unavailable: false,
         errorCode: null
       };
@@ -1866,6 +2291,7 @@
       const newIdx = state.playlist.length - 1;
       dom.urlInput.value = "";
       renderPlaylist();
+      updateOfflineUI();
       showToast("Track enqueued to SQLite", "success");
 
       if (state.playlist.length === 1 || state.activeIndex === -1) {
@@ -1879,6 +2305,10 @@
         author: newTrack.author,
         thumbnail: newTrack.thumbnail
       });
+
+      if (state.settings.autoCache && !isEffectivelyOffline()) {
+        cacheTrackOffline(newTrack.youtubeId, true);
+      }
 
       fetchTrackMetadata(parsed.id).then(meta => {
         newTrack.title = meta.title;
@@ -1948,10 +2378,17 @@
             : "lux-card hover:bg-[#121212] border-[#1e1e1e] text-neutral-300"
         } ${track.unavailable ? "opacity-60 border-neutral-700" : ""}`;
 
+        const isCaching = track.cacheStatus === "downloading" || track.cacheStatus === "queued";
+        const offlineBadgeHtml = track.isCached
+          ? `<span class="text-[9px] text-black bg-white font-bold px-1 py-0.2 shrink-0" title="Saved locally (${formatBytes(track.cacheSize)})">OFFLINE</span>`
+          : isCaching
+            ? `<span class="text-[9px] text-white bg-neutral-800 border border-neutral-600 px-1 py-0.2 animate-pulse shrink-0">${track.cacheStatus === "queued" ? "QUEUED" : "CACHING " + (track.cacheProgress || 0) + "%"}</span>`
+            : "";
+
         item.innerHTML = `
           <div class="relative w-10 h-10 shrink-0 bg-black border border-neutral-700 cursor-pointer overflow-hidden" data-action="play" data-index="${originalIndex}">
-            <img src="${track.thumbnail || ('https://img.youtube.com/vi/' + track.youtubeId + '/mqdefault.jpg')}" 
-                 alt="" class="w-full h-full object-cover grayscale contrast-125 group-hover:grayscale-0 transition" onerror="this.src='https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=100'">
+            <img src="${getTrackCoverUrl(track)}" 
+                 alt="" class="w-full h-full object-cover grayscale contrast-125 group-hover:grayscale-0 transition" onerror="this.onerror=null;this.src='${OFFLINE_FALLBACK_COVER}'">
             <div class="absolute inset-0 bg-black/60 flex items-center justify-center ${isActive ? 'opacity-100 bg-white/20' : 'opacity-0 group-hover:opacity-100'} transition">
               ${isActive ? `
                 <div class="flex items-end gap-0.5 h-3">
@@ -1970,12 +2407,17 @@
               ${escapeHtml(track.title)}
             </div>
             <div class="truncate text-[10px] font-mono text-neutral-500 mt-0.5 flex items-center gap-1.5">
-              <span>${escapeHtml(track.author || "YouTube")}</span>
+              <span class="truncate">${escapeHtml(track.author || "YouTube")}</span>
+              ${offlineBadgeHtml}
               ${track.unavailable ? `<span class="text-neutral-300 bg-neutral-800 px-1 py-0.2 border border-neutral-700">UNAVAILABLE (${track.errorCode || 'ERR'})</span>` : ''}
             </div>
           </div>
 
           <div class="flex items-center gap-1 shrink-0 font-mono text-xs">
+            ${track.isCached
+              ? `<button data-action="uncache" data-index="${originalIndex}" class="p-1 text-white hover:text-red-400" title="Saved offline (${formatBytes(track.cacheSize)}) — Click to delete local cache">✓</button>`
+              : `<button data-action="cache" data-index="${originalIndex}" class="p-1 text-neutral-500 hover:text-white ${isCaching ? 'animate-pulse text-white' : ''}" title="Download to Offline Vault">⬇</button>`
+            }
             <button data-action="bypass" data-index="${originalIndex}" class="p-1 text-neutral-500 hover:text-white" title="Direct Stream Bypass (B)">⚡</button>
             <button data-action="up" data-index="${originalIndex}" class="p-1 text-neutral-500 hover:text-white ${originalIndex === 0 ? 'invisible' : ''}" title="Up">▲</button>
             <button data-action="down" data-index="${originalIndex}" class="p-1 text-neutral-500 hover:text-white ${originalIndex === state.playlist.length - 1 ? 'invisible' : ''}" title="Down">▼</button>
@@ -2216,27 +2658,32 @@
       if (!activeTrack) {
         dom.trackTitle.textContent = "No track selected";
         dom.trackAuthor.textContent = "Select a track from the queue or input link above";
-        dom.trackCover.src = "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=400&auto=format&fit=crop&q=80";
+        dom.trackCover.src = OFFLINE_FALLBACK_COVER;
         dom.playStatusBadge.textContent = "IDLE";
         dom.playStatusBadge.className = "px-2.5 py-1 text-xs font-mono font-semibold bg-[#121212] text-neutral-400 border border-neutral-800";
         
         dom.clockActiveTrackTitle.textContent = "No track playing";
         dom.clockMiniTitle.textContent = "No track";
         dom.clockMiniAuthor.textContent = "WaveTube";
-        dom.clockMiniCover.src = "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=100";
+        dom.clockMiniCover.src = OFFLINE_FALLBACK_COVER;
         return;
       }
 
       dom.trackTitle.textContent = activeTrack.title;
       dom.trackAuthor.textContent = activeTrack.author || `ID: ${activeTrack.youtubeId}`;
-      const coverUrl = activeTrack.thumbnail || ('https://img.youtube.com/vi/' + activeTrack.youtubeId + '/hqdefault.jpg');
+      const coverUrl = getTrackCoverUrl(activeTrack);
+      dom.trackCover.onerror = () => { dom.trackCover.onerror = null; dom.trackCover.src = OFFLINE_FALLBACK_COVER; };
       dom.trackCover.src = coverUrl;
-      if (dom.djVinylCover) dom.djVinylCover.src = coverUrl;
+      if (dom.djVinylCover) {
+        dom.djVinylCover.onerror = () => { dom.djVinylCover.onerror = null; dom.djVinylCover.src = OFFLINE_FALLBACK_COVER; };
+        dom.djVinylCover.src = coverUrl;
+      }
 
       // Sync Clock Overlay Mini Bar
       dom.clockActiveTrackTitle.textContent = `${activeTrack.title} — ${activeTrack.author || 'YouTube'}`;
       dom.clockMiniTitle.textContent = activeTrack.title;
       dom.clockMiniAuthor.textContent = activeTrack.author || "YouTube";
+      dom.clockMiniCover.onerror = () => { dom.clockMiniCover.onerror = null; dom.clockMiniCover.src = OFFLINE_FALLBACK_COVER; };
       dom.clockMiniCover.src = coverUrl;
     }
 
@@ -2334,7 +2781,15 @@
       errorRetryCount = 0;
 
       if (state.useDirectAudio) {
-        playViaDirectStreamBypass(state.activeIndex);
+        const proxyStreamUrl = `/api/stream/audio?v=${encodeURIComponent(track.youtubeId)}`;
+        if (directAudioEl.src !== window.location.origin + proxyStreamUrl && !directAudioEl.src.endsWith(proxyStreamUrl)) {
+          directAudioEl.src = proxyStreamUrl;
+        }
+        directAudioEl.playbackRate = Number(state.settings.speed);
+        directAudioEl.volume = state.settings.muted ? 0 : (state.settings.volume / 100);
+        updateHeaderDisplay();
+        renderPlaylist();
+        setStatus("READY (DIRECT STREAM)", "bg-neutral-900 text-neutral-300 border-neutral-700");
         return;
       }
 
@@ -2362,14 +2817,31 @@
       track.errorCode = null;
       errorRetryCount = 0;
 
-      // In Video Mode, ALWAYS use direct stream bypass (never YouTube iframe which triggers error 150)
-      if (state.settings.videoMode) {
+      if (track.isCached || isEffectivelyOffline() || state.useDirectAudio || state.settings.videoMode) {
         playViaDirectStreamBypass(state.activeIndex);
-        return;
+      } else {
+        // Playing online via YouTube engine — auto-cache in background for future offline use
+        if (state.settings.autoCache && !track.isCached && !isEffectivelyOffline()) {
+          cacheTrackOffline(track.youtubeId, true);
+        }
+        if (ytReady && player) {
+          try {
+            if (typeof player.loadVideoById === "function") {
+              player.loadVideoById(track.youtubeId, 0);
+            } else if (typeof player.cueVideoById === "function") {
+              player.cueVideoById(track.youtubeId, 0);
+              player.playVideo();
+            }
+            applySettingsToPlayer();
+            updateHeaderDisplay();
+            renderPlaylist();
+          } catch (e) {
+            playViaDirectStreamBypass(state.activeIndex);
+          }
+        } else {
+          playViaDirectStreamBypass(state.activeIndex);
+        }
       }
-
-      // Default high-performance engine: Direct Stream Bypass (Zero CORS, 100% FFT, No Error 150)
-      playViaDirectStreamBypass(state.activeIndex);
     }
 
     function playTrackByIndex(idx) {
@@ -2383,6 +2855,8 @@
     }
 
     function togglePlayPause() {
+      resumeAudioContextOnInteraction();
+
       if (state.activeIndex === -1 && state.playlist.length > 0) {
         playTrackByIndex(0);
         return;
@@ -2392,9 +2866,27 @@
         return;
       }
 
-      if (state.useDirectAudio) {
+      const activeTrack = state.playlist[state.activeIndex];
+      if (state.useDirectAudio || isEffectivelyOffline() || (activeTrack && activeTrack.isCached) || !ytReady) {
         if (directAudioEl.paused) {
-          directAudioEl.play();
+          const currentTrack = state.playlist[state.activeIndex];
+          const expectedProxy = `/api/stream/audio?v=${encodeURIComponent(currentTrack ? currentTrack.youtubeId : '')}`;
+          if (!state.useDirectAudio || !directAudioEl.src || directAudioEl.error || !directAudioEl.src.includes(expectedProxy)) {
+            playViaDirectStreamBypass(state.activeIndex);
+            return;
+          }
+          const p = directAudioEl.play();
+          if (p !== undefined) {
+            p.catch(err => {
+              console.warn("Direct play notice:", err);
+              if (err.name === "NotAllowedError") {
+                setStatus("CLICK PLAY TO START", "bg-neutral-900 text-white border-neutral-600");
+                setPlayButtonState(false);
+              } else {
+                playViaDirectStreamBypass(state.activeIndex);
+              }
+            });
+          }
         } else {
           directAudioEl.pause();
         }
@@ -3945,6 +4437,14 @@
 
       if (action === "play") {
         playTrackByIndex(index);
+      } else if (action === "cache") {
+        const target = state.playlist[index];
+        if (target) cacheTrackOffline(target.youtubeId, false);
+      } else if (action === "uncache") {
+        const target = state.playlist[index];
+        if (target && confirm(`Remove "${target.title}" from Offline Vault?`)) {
+          removeOfflineTrack(target.youtubeId);
+        }
       } else if (action === "bypass") {
         playViaDirectStreamBypass(index);
       } else if (action === "remove") {
@@ -3986,6 +4486,35 @@
 
     // DJ Deck Toggle & Hardware Event Listeners
     dom.djModeToggleBtn.onclick = () => toggleDjMode();
+
+    // Offline Mode & Vault Modal Event Listeners
+    dom.offlineModeToggleBtn.onclick = () => toggleOfflineMode();
+    dom.offlineVaultBtn.onclick = () => {
+      refreshOfflineStatus();
+      dom.offlineVaultModal.classList.remove("hidden");
+      dom.offlineVaultModal.classList.add("flex");
+    };
+    const closeOfflineVault = () => {
+      dom.offlineVaultModal.classList.add("hidden");
+      dom.offlineVaultModal.classList.remove("flex");
+    };
+    dom.closeOfflineVaultBtn.onclick = closeOfflineVault;
+    dom.dismissOfflineVaultBtn.onclick = closeOfflineVault;
+    dom.offlineVaultModal.onclick = (e) => { if (e.target === dom.offlineVaultModal) closeOfflineVault(); };
+    dom.vaultOfflineModeBtn.onclick = () => toggleOfflineMode();
+    dom.vaultAutoCacheBtn.onclick = () => toggleAutoCache();
+    dom.vaultCacheAllBtn.onclick = () => cacheEntireQueue();
+    dom.vaultClearCacheBtn.onclick = () => clearOfflineVault();
+    dom.cacheAllQueueBtn.onclick = () => cacheEntireQueue();
+
+    window.addEventListener("offline", () => {
+      updateOfflineUI();
+      showToast("Internet disconnected — Offline Vault active for cached tracks", "info");
+    });
+    window.addEventListener("online", () => {
+      updateOfflineUI();
+      showToast("Back online — online fetching & auto-cache restored", "success");
+    });
 
     // 3-Band Rotary Knobs
     setupRotaryKnob(dom.djKnobLow, dom.djPointerLow, dom.djValLow, -24, 6, 0, true, val => {
@@ -4037,6 +4566,8 @@
         if (state.clockMode) toggleClockMode(false);
         dom.shortcutsModal.classList.add("hidden");
         dom.profileModal.classList.add("hidden");
+        dom.offlineVaultModal.classList.add("hidden");
+        dom.offlineVaultModal.classList.remove("flex");
         return;
       }
 
@@ -4087,19 +4618,22 @@
         toggleShuffle();
       } else if (e.key.toLowerCase() === "v") {
         toggleVideoMode();
+      } else if (e.key.toLowerCase() === "o") {
+        toggleOfflineMode();
       } else if (e.key === "?") {
         dom.shortcutsModal.classList.toggle("hidden");
       }
     });
 
-    // Heartbeat & Auto-Shutdown
+    // Heartbeat Keepalive (Server shuts down via watchdog only after 120s of no connection and no playback)
     if (window.location.protocol.startsWith("http")) {
-      setInterval(() => { fetch("/api/heartbeat", { method: "POST" }).catch(() => {}); }, 3000);
-      window.addEventListener("beforeunload", () => {
-        try { navigator.sendBeacon ? navigator.sendBeacon("/api/shutdown") : fetch("/api/shutdown", { method: "POST", keepalive: true }).catch(() => {}); } catch (e) {}
-      });
-      window.addEventListener("pagehide", () => {
-        try { if (navigator.sendBeacon) navigator.sendBeacon("/api/shutdown"); } catch (e) {}
+      setInterval(() => {
+        fetch("/api/heartbeat", { method: "POST" }).catch(() => {});
+      }, 3000);
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          fetch("/api/heartbeat", { method: "POST" }).catch(() => {});
+        }
       });
     }
 
